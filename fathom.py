@@ -20,7 +20,6 @@ DEFAULT_PASS_WORDLIST  = "/usr/share/wordlists/rockyou.txt"
 DEFAULT_USER_WORDLIST  = "/usr/share/wordlists/metasploit/unix_users.txt"
 DEFAULT_DIR_WORDLIST   = "/usr/share/wordlists/dirbuster/directory-list-2.3-medium.txt"
 DEFAULT_SUB_WORDLIST   = "/usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt"
-DEFAULT_RECURSE_DEPTH  = 2
 
 
 # ─────────────────────────────────────────────
@@ -148,38 +147,6 @@ def parse_nmap_xml(xml_file):
 # ─────────────────────────────────────────────
 
 # ── WEB ──────────────────────────────────────
-def _parse_gobuster_dirs(output):
-    """Return directory paths found in gobuster output (3xx responses only)."""
-    dirs = []
-    for line in output.splitlines():
-        line = line.strip()
-        if not line or "(Status:" not in line:
-            continue
-        parts = line.split()
-        if parts and "Status: 30" in line:
-            dirs.append(parts[0])
-    return dirs
-
-
-def _gobuster_recurse(url, wl, outdir, port, depth, visited=None):
-    """Run gobuster on url, then recurse into discovered directories."""
-    if visited is None:
-        visited = set()
-    url = url.rstrip("/")
-    if url in visited or depth < 0:
-        return
-    visited.add(url)
-
-    label = url.replace("://", "_").replace("/", "_").strip("_")[:60]
-    outfile = str(outdir / f"gobuster_{port}_{label}.txt")
-    _, output = run(["gobuster", "dir", "-u", url, "-w", wl,
-                     "-o", outfile, "-t", "40", "--no-error", "-q"])
-
-    if depth > 0:
-        for path in _parse_gobuster_dirs(output):
-            _gobuster_recurse(url + path, wl, outdir, port, depth - 1, visited)
-
-
 def enum_web(ip, port, dirs, args):
     proto = "https" if port == 443 or port == 8443 else "http"
     url   = f"{proto}://{ip}:{port}"
@@ -190,25 +157,37 @@ def enum_web(ip, port, dirs, args):
         run(["whatweb", "-a", "3", url],
             logfile=str(dirs["web"] / f"whatweb_{port}.txt"))
 
-    # gobuster / ffuf — with subdirectory recursion
-    wl    = args.dir_wordlist
-    depth = args.recurse_depth
+    # ffuf / gobuster — flat (top-level) directory brute-force
+    wl = args.dir_wordlist
     if tool_exists("ffuf"):
         cmd = ["ffuf", "-c", "-u", f"{url}/FUZZ", "-w", wl,
                "-o", str(dirs["web"] / f"ffuf_{port}.json"),
                "-of", "json", "-t", "40", "-ac", "-mc", "200,204,301,302,307,401,403"]
         run(cmd)
     elif tool_exists("gobuster"):
-        _gobuster_recurse(url, wl, dirs["web"], port, depth)
+        run(["gobuster", "dir", "-u", url, "-w", wl,
+             "-o", str(dirs["web"] / f"gobuster_{port}.txt"),
+             "-t", "40", "--no-error", "-q"])
     else:
         log("Neither ffuf nor gobuster found — skipping dir brute-force", "WARN")
 
 
 # ── DNS / SUBDOMAINS ─────────────────────────
 def is_domain(target):
-    """Return True if target looks like a hostname rather than a bare IP."""
+    """Return True only if target looks like a DNS name worth subdomain enum.
+
+    Rejects IPv4, IPv6, and single-label hosts (e.g. 'localhost') so we don't
+    waste a subdomain brute-force on something that can't have subdomains.
+    """
     import re
-    return not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", target)
+    # IPv4 dotted-quad
+    if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", target):
+        return False
+    # IPv6 contains colons; bare IPs/hosts have none of the dots we need
+    if ":" in target:
+        return False
+    # Must have at least one dot and a letter (rules out 'localhost' and numerics)
+    return "." in target and any(c.isalpha() for c in target)
 
 def enum_subdomains(domain, dirs, args):
     log(f"Subdomain enumeration → {domain}", "INFO")
@@ -353,7 +332,7 @@ def dispatch(ip, services, dirs, args):
 def write_summary(ip, services, dirs):
     summary_path = dirs["root"] / "summary.txt"
     lines = [
-        f"autoenum.py — Summary Report",
+        f"fathom.py — Summary Report",
         f"Target : {ip}",
         f"Date   : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"Output : {dirs['root']}",
@@ -385,7 +364,7 @@ def write_summary(ip, services, dirs):
 # ─────────────────────────────────────────────
 def parse_args():
     p = argparse.ArgumentParser(
-        description="autoenum.py — nmap-driven automated enumeration",
+        description="fathom.py — nmap-driven automated enumeration",
         formatter_class=argparse.RawTextHelpFormatter
     )
     p.add_argument("target",
@@ -403,9 +382,6 @@ def parse_args():
     p.add_argument("--dir-wordlist", default=DEFAULT_DIR_WORDLIST,
         dest="dir_wordlist",
         help=f"Directory list for gobuster/ffuf\n(default: {DEFAULT_DIR_WORDLIST})")
-    p.add_argument("--recurse-depth", type=int, default=DEFAULT_RECURSE_DEPTH,
-        dest="recurse_depth",
-        help=f"Subdirectory recursion depth for ffuf/gobuster\n(default: {DEFAULT_RECURSE_DEPTH}, 0 = top-level only)")
     p.add_argument("--sub-wordlist", default=DEFAULT_SUB_WORDLIST,
         dest="sub_wordlist",
         help=f"Subdomain wordlist for DNS brute-forcing\n(default: {DEFAULT_SUB_WORDLIST})")
@@ -426,7 +402,6 @@ def main():
     log(f"Target: {C.BOLD}{ip}{C.RESET}", "INFO")
     log(f"Output root: {dirs['root']}", "INFO")
     log(f"Brute-force: {'ENABLED' if args.brute else 'disabled (pass --brute to enable)'}", "INFO")
-    log(f"Dir recursion depth: {args.recurse_depth}", "INFO")
     print()
 
     # ── Phase 1: quick scan ──────────────────
